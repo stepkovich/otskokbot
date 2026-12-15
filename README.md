@@ -20,8 +20,18 @@
 - Код строго по паттернам [binance-connector-python](https://github.com/binance/binance-connector-python).
 - `Decimal` везде, где возможно; WebSocket везде, где возможно; всё округляется по тик-сайзу монеты.
 - Работа 24/7, переживает любые сбои и события.
-- Режимы testnet/mainnet (переключатель в `.env`, по умолчанию testnet).
+- Режимы demonet / mainnet / testnet (переключатель в `.env`, по умолчанию demonet).
 - Каждая сделка логируется в Telegram: время, монета, причина входа/выхода, результат в %.
+
+## Окружения Binance (фьючерсы USDT-M)
+
+| Режим | REST | WebSocket |
+|---|---|---|
+| `demonet` (по умолчанию) | `https://demo-fapi.binance.com` | `wss://demo-fstream.binance.com` |
+| `mainnet` | `https://fapi.binance.com` | `wss://fstream.binance.com` |
+| `testnet` | `https://testnet.binancefuture.com` | уточняется по `binance-connector-python` при разработке |
+
+demonet — Demo Trading окружение Binance: виртуальные средства, API-ключи создаются в разделе Demo Trading (demo.binance.com). По документации Binance именно demo-окружение сейчас является тестовым для USDT-M фьючерсов; старый testnet ещё отвечает, но оставлен как отдельный режим.
 
 ## Структура проекта
 
