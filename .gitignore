@@ -1,2 +1,40 @@
+# --- Секреты (никогда не коммитить) ---
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# --- Внутренние каталоги песочницы (не относятся к боту) ---
 skills/
+upload/
+download/
+db/
 node_modules/
+.next/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# --- Логи и данные бота ---
+logs/
+*.log
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
