@@ -15,23 +15,21 @@ from .strategy import StrategyEngine
 
 logger = logging.getLogger(__name__)
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
 def save_state(engines: Dict[str, StrategyEngine], path: str) -> None:
-    """Атомарно сохранить состояние всех монет с активной торговлей."""
+    """Атомарно сохранить состояние монет с активной торговлей."""
     payload = {"version": STATE_VERSION, "symbols": {}}
     for symbol, engine in engines.items():
         st = engine.state
         has_activity = (
             st.deals
-            or st.wait_deadline is not None
-            or st.cascade_wait_deadline is not None
             or st.pause_until > 0
             or st.first_signal_time is not None
         )
         if has_activity:
-            payload["symbols"][symbol] = st.model_dump()
+            payload["symbols"][symbol] = st.model_dump(mode="json")
     try:
         directory = os.path.dirname(os.path.abspath(path)) or "."
         os.makedirs(directory, exist_ok=True)

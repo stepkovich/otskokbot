@@ -7,8 +7,6 @@ data.binance.vision — публичные дневные архивы, без �
 Запуск: python backtest/fetch_data.py
 """
 
-import json
-import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -18,7 +16,6 @@ import requests
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
 KLINES = DATA / "klines"
-EXCHANGE_INFO = DATA / "exchange_info.json"
 
 FUTURES_UM_DAILY = (
     "https://data.binance.vision/data/futures/um/daily/klines"
@@ -29,8 +26,9 @@ FUTURES_UM_DAILY = (
 # fapi/v1/exchangeInfo это не зависит от блокировок API по IP.
 VISION_LIST_URL = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 
-# Окно бектеста: 7 полных дней оценки + 1 день прогрева (нужен полный
-# 24-часовой запас истории для дна суток, как в тёплом старте бота).
+# Окно бектеста: 1 день прогрева (цепочка закрытий для окна сигнала
+# «5 минут назад», как тёплый старт бота) + 7 полных дней оценки.
+
 WARMUP_DAY = "2026-12-07"
 EVAL_DAYS = [
     "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11",

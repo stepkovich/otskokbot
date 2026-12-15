@@ -1,6 +1,7 @@
-"""Pydantic-модели бота (по паттернам models модуля SDK).
+"""Модели бота (стиль — по образцу models модуля SDK).
 
-Все цены и количества — Decimal (строки из ответов биржи конвертируются без потерь).
+Все цены и количества — Decimal (строки из ответов биржи конвертируются
+без потерь).
 """
 
 from decimal import Decimal
@@ -11,15 +12,36 @@ from pydantic import BaseModel, Field
 from .enums import DealKind, ExitReason
 
 
-class Candle(BaseModel):
-    """Закрытая минутная свеча. open_time — время открытия в мс."""
+class Candle:
+    """Закрытая секундная свеча, собранная из aggTrade.
 
-    open_time: int
-    open: Decimal
-    high: Decimal
-    low: Decimal
-    close: Decimal
-    close_time: int
+    Лёгкий класс со слотами: таких свечей тысячи в секунду, pydantic тут
+    не нужен. Используется и бектестом (там свечи минутные, но той же формы).
+    """
+
+    __slots__ = ("open_time", "open", "high", "low", "close", "close_time")
+
+    def __init__(
+        self,
+        open_time: int,
+        open: Decimal,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+        close_time: int,
+    ) -> None:
+        self.open_time = open_time
+        self.open = open
+        self.high = high
+        self.low = low
+        self.close = close
+        self.close_time = close_time
+
+    def __repr__(self) -> str:  # pragma: no cover - отладка
+        return (
+            f"Candle({self.open_time}, o={self.open}, h={self.high}, "
+            f"l={self.low}, c={self.close})"
+        )
 
 
 class SymbolFilters(BaseModel):
@@ -44,7 +66,7 @@ class Fill(BaseModel):
 
 
 class Deal(BaseModel):
-    """Активная сделка (вход). Границы выхода — по ТЗ, у каждой сделки свои."""
+    """Активная сделка (вход). Границы выхода — по оригиналу, у каждой свои."""
 
     kind: DealKind
     entry_price: Decimal  # фактическая средняя цена входа (ответ биржи)
@@ -53,12 +75,11 @@ class Deal(BaseModel):
     entry_candle_close_time: int  # время закрытия свечи входа (мс)
     profit_level: Decimal  # первый вход: +1,5%; каскад: +2%
     loss_level: Decimal  # первый вход: -0,7%; каскад: -1%
-    candles_seen: int = 0  # закрытых свечей после входа
     entry_fee: Decimal = Decimal("0")
 
 
 class EngineAction(BaseModel):
-    """Решение движка стратегии по закрытой свече."""
+    """Решение движка по закрытой свече (или по таймеру тайм-аута)."""
 
     kind: DealKind  # первый / второй вход
     is_entry: bool  # True — вход, False — выход
@@ -71,10 +92,7 @@ class EngineAction(BaseModel):
 class CoinState(BaseModel):
     """Полное состояние монеты для персиста (state.json)."""
 
-    phase: str = "IDLE"
-    first_signal_time: Optional[int] = None  # время сигнала текущего цикла (закрытие сигнальной свечи)
-    wait_deadline: Optional[int] = None  # дедлайн подтверждения (10 мин от сигнала)
-    cascade_wait_deadline: Optional[int] = None
+    first_signal_time: Optional[int] = None  # close time сигнальной свечи первого входа цикла
     cascade_done: bool = False  # второй вход в текущем цикле уже сделан
     deals: Dict[str, Deal] = Field(default_factory=dict)  # kind.value -> Deal
     pause_until: int = 0  # пауза входов до этого времени (мс, время выхода + 20 мин)
@@ -103,13 +121,10 @@ class TradeRecord(BaseModel):
         )
 
 
-def quantize_qty_up(qty_raw: Decimal, step: Decimal, min_qty: Decimal) -> Decimal:
-    """Округление количества вверх до шага и не меньше minQty."""
-    steps = (qty_raw / step).to_integral_value(rounding="ROUND_CEILING")
-    qty = steps * step
-    if qty < min_qty:
-        qty = min_qty
-    return qty
+def quantize_qty_floor(qty_raw: Decimal, step: Decimal) -> Decimal:
+    """Округление количества ВНИЗ до шага биржи (не больше расчётного)."""
+    steps = (qty_raw / step).to_integral_value(rounding="ROUND_FLOOR")
+    return steps * step
 
 
 def compute_result_pct(

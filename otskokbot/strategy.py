@@ -1,33 +1,38 @@
 """Движок стратегии «Отскок» — автомат состояния на каждую монету.
 
-Логика строго по ТЗ (docs/промт_бот_отскок.md), без индикаторов и усовершенствований.
+Конфигурация — ОРИГИНАЛЬНАЯ из исследования (docs/промт_бот_отскок_оригинал_из_чата.md),
+выбрана владельцем 2026-12-16: «делаем всё как в оригинале», единственное
+отклонение — монеты (все фьючерсы USDT-M Binance, а не 10 из исследования).
+Фильтры «зелёная свеча» и «дно суток» НЕ используются — по замерам именно они
+давали 0 входов (см. ПАМЯТЬ_ПРОЕКТА.md); прибыльной в исследовании была
+конфигурация с входом сразу по сигналу.
 
-Сигнал: закрытие текущей минутной свечи упало на 4% и больше относительно
-закрытия свечи 5 минут назад (по закрытиям, не по максимумам/минимумам).
+Логика работает на СВЕТЯХ ЛЮБОЙ ГРАНУЛЯРНОСТИ (секундные из aggTrade в бою,
+минутные в бектесте): все тайминги — по времени закрытия свечей, а не по
+их счёту.
 
-Три обязательных фильтра входа:
-1. Час сигнала (UTC) не 12, 14, 15, 21.
-2. Цена на дне суток: цена закрытия зелёной свечи не выше минимума
-   за 24 часа более чем на 0,2%.
-3. Подтверждение: не покупать сразу, ждать до 10 минут первую зелёную
-   свечу (закрытие выше предыдущего закрытия). Вход по цене закрытия
-   этой свечи. Нет зелёной за 10 минут — сделка отменяется.
+Сигнал: закрытие текущей свечи упало на 4% и больше относительно закрытия
+5 минут назад (по закрытиям, не по максимумам/минимумам).
 
-Второй вход (каскад): повторный сигнал в течение 30 минут от первого
-СИГНАЛА — второй вход в тот же обвал тем же способом, границы шире.
-Один первый вход и один второй в одной монете.
+Вход — СРАЗУ по сигнальной свече (первый вход). Час сигнала (UTC) не 12,
+14, 15, 21. Пауза 20 минут после выхода блокирует только новые первые
+входы.
+
+Второй вход (каскад): повторный сигнал в течение 30 минут от СИГНАЛА
+первого входа — второй вход в тот же обвал (в том числе после закрытия
+первой сделки; пауза каскад не блокирует). Один первый вход и один
+второй в монете за цикл.
 
 Выход (у каждой сделки свои границы, проверка по каждой закрытой свече):
 - первый вход: +1,5% прибыль / -0,7% убыток, 15 минут;
 - каскад: +2% / -1%, 15 минут;
 - максимум свечи >= уровень прибыли — прибыль; минимум свечи <= уровень
   убытка — убыток; оба касания в одной свече — убыток (пессимистично);
-- ни того ни другого за 15 минут — выход по закрытию 15-й минуты.
+- ни того ни другого за 15 минут — выход по закрытию свечи, на которой
+  истёк тайм-аут (в бою дублируется таймером, если сделки не торгуются).
 
-После выхода — пауза 20 минут по монете (никаких входов).
-
-Уровни выхода считаются от ФАКТИЧЕСКОЙ цены входа (ответ биржи — единственный
-источник правды). К тик-сайзу приводятся величины, отправляемые на биржу.
+Уровни выхода считаются от ФАКТИЧЕСКОЙ цены входа (ответ биржи —
+единственный источник правды).
 """
 
 import logging
@@ -39,14 +44,13 @@ from .models import Candle, CoinState, Deal, EngineAction
 
 logger = logging.getLogger(__name__)
 
-# Константы ТЗ
-DROP_PCT = Decimal("4")               # падение 4% и больше
-CONFIRM_WINDOW_MS = 10 * 60 * 1000    # ждать зелёную свечу до 10 минут
-CASCADE_WINDOW_MS = 30 * 60 * 1000    # второй сигнал в течение 30 минут от первого сигнала
-EXIT_TIMEOUT_CANDLES = 15             # выход по времени через 15 минут
-EXIT_PAUSE_MS = 20 * 60 * 1000        # пауза после выхода — 20 минут
-DAY_LOW_TOLERANCE = Decimal("1.002")  # не выше дна суток более чем на 0,2%
-BLOCKED_HOURS_UTC = {12, 14, 15, 21}  # часы без отскока
+# Константы оригинала исследования
+DROP_PCT = Decimal("4")                  # падение 4% и больше за 5 минут
+LOOKBACK_MS = 5 * 60 * 1000              # окно сигнала — 5 минут
+CASCADE_WINDOW_MS = 30 * 60 * 1000        # второй сигнал в течение 30 минут от первого
+EXIT_TIMEOUT_MS = 15 * 60 * 1000         # выход по времени через 15 минут
+EXIT_PAUSE_MS = 20 * 60 * 1000           # пауза после выхода — 20 минут
+BLOCKED_HOURS_UTC = {12, 14, 15, 21}      # часы без отскока
 
 # Границы выхода
 PROFIT_FIRST = Decimal("1.015")   # первый вход: +1,5%
@@ -58,9 +62,9 @@ LOSS_CASCADE = Decimal("0.99")    # каскад: -1%
 class StrategyEngine:
     """Автомат состояния одной монеты. Чистая логика без I/O.
 
-    Обрабатывает закрытые свечи и возвращает действия (вход/выход).
-    Исполнитель превращает действия в ордера и сообщает результаты
-    через on_fill / on_exit_fill / on_order_failed.
+    Обрабатывает закрытые свечи (и таймер) и возвращает действия
+    (вход/выход). Исполнитель превращает действия в ордера и сообщает
+    результаты через on_fill / on_exit_fill / on_order_failed.
     """
 
     def __init__(self, symbol: str, state: Optional[CoinState] = None) -> None:
@@ -68,16 +72,12 @@ class StrategyEngine:
         self.state = state or CoinState()
 
     # ------------------------------------------------------------------ #
-    #  Фаза — вычисляемая (ожидания подтверждения + активные сделки + пауза)
+    #  Фаза — вычисляемая (активные сделки + пауза)
     # ------------------------------------------------------------------ #
 
     @property
     def phase(self) -> CoinPhase:
         st = self.state
-        if st.cascade_wait_deadline is not None:
-            return CoinPhase.WAIT_CASCADE
-        if st.wait_deadline is not None:
-            return CoinPhase.WAIT_FIRST
         first = DealKind.FIRST.value in st.deals
         cascade = DealKind.CASCADE.value in st.deals
         if first and cascade:
@@ -91,12 +91,12 @@ class StrategyEngine:
         return CoinPhase.IDLE
 
     # ------------------------------------------------------------------ #
-    #  Проверки ТЗ
+    #  Проверки
     # ------------------------------------------------------------------ #
 
     @staticmethod
     def _hour_ok(candle_close_time_ms: int) -> bool:
-        """Фильтр 1: время сигнала не 12:00, 14:00, 15:00, 21:00 UTC."""
+        """Час сигнала (UTC) не 12, 14, 15, 21."""
         return (candle_close_time_ms // 3_600_000) % 24 not in BLOCKED_HOURS_UTC
 
     @staticmethod
@@ -105,21 +105,12 @@ class StrategyEngine:
         return close <= close_5m_ago * (Decimal(1) - DROP_PCT / Decimal(100))
 
     @staticmethod
-    def _is_green(candle: Candle, prev_close: Decimal) -> bool:
-        """Зелёная свеча: закрытие выше предыдущего закрытия."""
-        return candle.close > prev_close
-
-    @staticmethod
-    def _at_day_low(price: Decimal, low_24h: Decimal) -> bool:
-        """Фильтр 2: цена не выше минимума 24 часов более чем на 0,2%."""
-        return price <= low_24h * DAY_LOW_TOLERANCE
-
-    def _is_paused(self, now_ms: int) -> bool:
-        return now_ms < self.state.pause_until
-
-    @staticmethod
     def _exit_reason(deal: Deal, candle: Candle) -> Optional[ExitReason]:
-        """Границы выхода по закрытой свече (пессимистично при двойном касании)."""
+        """Границы выхода по закрытой свече + тайм-аут по времени.
+
+        Пессимистично при двойном касании, тайм-аут — по часам
+        (close_time - entry_close_time >= 15 минут).
+        """
         profit_hit = candle.high >= deal.profit_level
         loss_hit = candle.low <= deal.loss_level
         if profit_hit and loss_hit:
@@ -128,7 +119,7 @@ class StrategyEngine:
             return ExitReason.PROFIT
         if loss_hit:
             return ExitReason.LOSS
-        if deal.candles_seen >= EXIT_TIMEOUT_CANDLES:
+        if candle.close_time - deal.entry_candle_close_time >= EXIT_TIMEOUT_MS:
             return ExitReason.TIMEOUT
         return None
 
@@ -139,133 +130,117 @@ class StrategyEngine:
     def process_closed_candle(
         self,
         candle: Candle,
-        prev_close: Optional[Decimal],
-        low_24h: Optional[Decimal],
         close_5m_ago: Optional[Decimal],
     ) -> List[EngineAction]:
-        """Обработать закрытую свечу, вернуть список действий."""
+        """Обработать закрытую свечу, вернуть список действий.
+
+        Сначала выходы (по этой свече), затем сигнал (вход сразу).
+        """
         actions: List[EngineAction] = []
         st = self.state
         now = candle.close_time
 
-        # 1) Дедлайны подтверждений: зелёной свечи нет за 10 минут — отмена
-        if st.wait_deadline is not None and now > st.wait_deadline:
-            st.wait_deadline = None
-            st.first_signal_time = None
-            logger.info("%s: зелёной свечи за 10 минут нет — вход отменён", self.symbol)
-        if st.cascade_wait_deadline is not None and now > st.cascade_wait_deadline:
-            st.cascade_wait_deadline = None
-            logger.info("%s: каскадного подтверждения за 10 минут нет — отмена", self.symbol)
+        # 1) Выходы по активным сделкам (свеча входа не проверяется:
+        #    её максимум/минимум были до входа)
+        for kind_value in list(st.deals.keys()):
+            deal = st.deals[kind_value]
+            if candle.close_time <= deal.entry_candle_close_time:
+                continue
+            reason = self._exit_reason(deal, candle)
+            if reason is not None:
+                actions.append(EngineAction(
+                    kind=deal.kind, is_entry=False, ref_price=candle.close,
+                    candle_close_time=now, exit_reason=reason, deal=deal,
+                ))
+                st.deals.pop(kind_value, None)
+                st.pause_until = max(st.pause_until, now + EXIT_PAUSE_MS)
 
         # 2) Сигнал падения 4% за 5 минут
         if close_5m_ago is not None and self._is_drop_signal(candle.close, close_5m_ago):
-            self._on_signal(candle)
-
-        # 3) Подтверждение зелёной свечей (вход):
-        #    — первый вход только вне паузы;
-        #    — каскадный вход — это продолжение ТЕКУЩЕГО обвала, пауза его не
-        #      блокирует (иначе второй вход по ТЗ был бы невозможен: при
-        #      продолжении падения первая сделка всегда закрывается по стопу,
-        #      включая паузу 20 минут, и подтверждение каскада умерло бы в паузе).
-        if (
-            prev_close is not None
-            and low_24h is not None
-            and self._is_green(candle, prev_close)
-            and self._at_day_low(candle.close, low_24h)
-        ):
-            if (
-                st.wait_deadline is not None
-                and now > st.wait_deadline - CONFIRM_WINDOW_MS
-                and not self._is_paused(now)
-            ):
-                actions.append(EngineAction(
-                    kind=DealKind.FIRST, is_entry=True, ref_price=candle.close,
-                    candle_close_time=now,
-                ))
-                st.wait_deadline = None
-            elif (
-                st.cascade_wait_deadline is not None
-                and now > st.cascade_wait_deadline - CONFIRM_WINDOW_MS
-            ):
-                actions.append(EngineAction(
-                    kind=DealKind.CASCADE, is_entry=True, ref_price=candle.close,
-                    candle_close_time=now,
-                ))
-                st.cascade_wait_deadline = None
-                st.cascade_done = True
-
-        # 4) Выходы по активным сделкам
-        for kind_value in list(st.deals.keys()):
-            deal = st.deals[kind_value]
-            if candle.close_time > deal.entry_candle_close_time:
-                deal.candles_seen += 1
-                reason = self._exit_reason(deal, candle)
-                if reason is not None:
-                    actions.append(EngineAction(
-                        kind=deal.kind, is_entry=False, ref_price=candle.close,
-                        candle_close_time=now, exit_reason=reason, deal=deal,
-                    ))
-                    st.deals.pop(kind_value, None)
-                    st.pause_until = max(st.pause_until, candle.close_time + EXIT_PAUSE_MS)
+            actions.extend(self._on_signal(candle))
 
         return actions
 
     # ------------------------------------------------------------------ #
-    #  Сигнал
+    #  Таймер тайм-аута (нет сделок по монете — свеча не закрывается)
     # ------------------------------------------------------------------ #
 
-    def _on_signal(self, candle: Candle) -> None:
-        """Обработка сигнала «падение 4% за 5 минут» по закрытой свече.
+    def process_timeout(self, now_ms: int, ref_price: Optional[Decimal]) -> List[EngineAction]:
+        """Выход по времени для сделок, чей 15-минутный срок истёк.
 
-        Пауза после выхода блокирует только НОВЫЕ первые входы (новые циклы);
-        каскадный сигнал текущего обвала паузой не блокируется (см. комментарий
-        в process_closed_candle).
+        Вызывается таймером бота (например, когда по монете нет сделок
+        и секундные свечи не закрываются). Цена — последнее известное
+        закрытие; фактическая цена выхода — ответ биржи.
         """
+        actions: List[EngineAction] = []
+        st = self.state
+        for kind_value in list(st.deals.keys()):
+            deal = st.deals[kind_value]
+            if now_ms - deal.entry_candle_close_time < EXIT_TIMEOUT_MS:
+                continue
+            actions.append(EngineAction(
+                kind=deal.kind, is_entry=False,
+                ref_price=ref_price if ref_price is not None else deal.entry_price,
+                candle_close_time=now_ms, exit_reason=ExitReason.TIMEOUT, deal=deal,
+            ))
+            st.deals.pop(kind_value, None)
+            st.pause_until = max(st.pause_until, now_ms + EXIT_PAUSE_MS)
+        return actions
+
+    # ------------------------------------------------------------------ #
+    #  Сигнал — вход сразу
+    # ------------------------------------------------------------------ #
+
+    def _on_signal(self, candle: Candle) -> List[EngineAction]:
         st = self.state
         now = candle.close_time
-
-        if st.wait_deadline is not None:
-            return  # уже ждём подтверждение первого сигнала этого обвала
-
-        if st.cascade_wait_deadline is not None:
-            return  # уже ждём каскадное подтверждение
-
         in_window = (
             st.first_signal_time is not None
             and now <= st.first_signal_time + CASCADE_WINDOW_MS
         )
 
         if st.deals:
-            # Есть активные сделки: каскад возможен, только если второй вход ещё
-            # не делался и сигнал пришёл в течение 30 минут от первого сигнала.
-            if in_window and not st.cascade_done and DealKind.FIRST.value in st.deals:
-                if not self._hour_ok(now):
-                    logger.info("%s: каскадный сигнал в запрещённый час UTC — пропуск", self.symbol)
-                    return
-                st.cascade_wait_deadline = now + CONFIRM_WINDOW_MS
-                logger.info("%s: каскадный сигнал (30 мин от первого) — ждём зелёную свечу", self.symbol)
-            return  # прочие сигналы при активных сделках ничего не создают
+            # Активные сделки: возможен только каскад (первая ещё открыта,
+            # второй вход ещё не делался, сигнал в 30-минутном окне).
+            if (
+                in_window
+                and not st.cascade_done
+                and DealKind.FIRST.value in st.deals
+                and self._hour_ok(now)
+            ):
+                st.cascade_done = True
+                logger.info("%s: каскадный сигнал — второй вход сразу", self.symbol)
+                return [EngineAction(
+                    kind=DealKind.CASCADE, is_entry=True,
+                    ref_price=candle.close, candle_close_time=now,
+                )]
+            return []
 
-        # Сделок нет. Внутри 30-минутного окна каскада второй вход ещё возможен —
-        # по ТЗ сигнал в течение 30 минут от первого сигнала и есть второй вход
-        # (даже если первая сделка уже закрылась — обвал продолжается).
-        if in_window and not st.cascade_done and st.first_signal_time is not None:
-            if not self._hour_ok(now):
-                return
-            st.cascade_wait_deadline = now + CONFIRM_WINDOW_MS
-            logger.info("%s: каскадный сигнал после выхода первой сделки — ждём зелёную свечу", self.symbol)
-            return
+        # Сделок нет. Второй вход того же обвала (первая сделка закрыта,
+        # окно 30 минут ещё живо, каскад ещё не делался) — пауза не блокирует.
+        if in_window and not st.cascade_done:
+            if self._hour_ok(now):
+                st.cascade_done = True
+                logger.info("%s: каскадный сигнал после выхода первой — второй вход", self.symbol)
+                return [EngineAction(
+                    kind=DealKind.CASCADE, is_entry=True,
+                    ref_price=candle.close, candle_close_time=now,
+                )]
+            return []
 
-        # Новый цикл: первый сигнал (в паузе после выхода — не входить снова сразу)
-        if self._is_paused(now):
-            return
+        # Новый цикл — первый вход (не в паузе, час разрешён).
+        if now < st.pause_until:
+            return []
         if not self._hour_ok(now):
             logger.info("%s: сигнал в запрещённый час UTC — пропуск", self.symbol)
-            return
+            return []
         st.first_signal_time = now
-        st.wait_deadline = now + CONFIRM_WINDOW_MS
         st.cascade_done = False
-        logger.info("%s: сигнал падения 4%%/5мин — ждём зелёную свечу до 10 минут", self.symbol)
+        logger.info("%s: сигнал падения 4%%/5мин — первый вход сразу", self.symbol)
+        return [EngineAction(
+            kind=DealKind.FIRST, is_entry=True,
+            ref_price=candle.close, candle_close_time=now,
+        )]
 
     # ------------------------------------------------------------------ #
     #  Обратные вызовы исполнителя
@@ -303,7 +278,14 @@ class StrategyEngine:
         logger.info("%s: выход %s исполнен, пауза до %s", self.symbol, kind.value, st.pause_until)
 
     def on_order_failed(self, kind: DealKind) -> None:
-        """Вход не исполнен (отказ биржи) — цикл сможет повториться новым сигналом."""
-        if kind is DealKind.CASCADE:
-            self.state.cascade_done = False  # каскадный сигнал может прийти снова
+        """Вход не исполнен (отказ биржи).
+
+        Первый: цикл сбрасывается — новый сигнал начнёт новый цикл.
+        Каскад: сбрасываем cascade_done — сигнал может прийти снова.
+        """
+        if kind is DealKind.FIRST:
+            self.state.first_signal_time = None
+            self.state.cascade_done = False
+        else:
+            self.state.cascade_done = False
         logger.warning("%s: вход (%s) не исполнен", self.symbol, kind.value)

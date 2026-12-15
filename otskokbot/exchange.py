@@ -7,7 +7,7 @@
 import logging
 import time
 from decimal import Decimal
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from binance_common.errors import Error as BinanceError, TooManyRequestsError
 from binance_sdk_derivatives_trading_usds_futures.derivatives_trading_usds_futures import (
@@ -16,11 +16,11 @@ from binance_sdk_derivatives_trading_usds_futures.derivatives_trading_usds_futur
 )
 
 from .config import Config
-from .models import Candle, Fill, SymbolFilters
+from .models import Fill, SymbolFilters
 
 logger = logging.getLogger(__name__)
 
-HISTORY_CANDLES = 1440  # 24 часа минутных свечей
+SEED_MINUTES = 7  # минут тёплого старта: окно сигнала 5 минут + запас
 
 
 def _dec(value) -> Decimal:
@@ -71,26 +71,24 @@ class BinanceFutures:
                 logger.warning("Фильтры %s не разобраны: %s", s.symbol, e)
         return result
 
-    def fetch_history(self, symbol: str) -> List[Candle]:
-        """История закрытых минутных свечей за 24 часа (тёплый старт)."""
-        data = self._rest.kline_candlestick_data(
-            symbol=symbol, interval="1m", limit=HISTORY_CANDLES + 1
+    def fetch_seed_closes(self, symbol: str) -> List[Tuple[int, Decimal]]:
+        """Опорные закрытия последних минут (тёплый старт).
+
+        Секундной истории у фьючерсов нет, а для сигнала «падение за
+        5 минут» достаточно цепочки цен закрытия — берём закрытые
+        минутные свечи. Возвращает [(close_time_ms, close), ...].
+        """
+        rows = self._rest.kline_candlestick_data(
+            symbol=symbol, interval="1m", limit=SEED_MINUTES + 1
         ).data()
         now_ms = int(time.time() * 1000)
-        candles = []
-        for k in data or []:
+        seeds: List[Tuple[int, Decimal]] = []
+        for k in rows or []:
             close_time = int(k[6])
             if close_time > now_ms:
                 continue  # ещё формирующаяся свеча
-            candles.append(Candle(
-                open_time=int(k[0]),
-                open=_dec(k[1]),
-                high=_dec(k[2]),
-                low=_dec(k[3]),
-                close=_dec(k[4]),
-                close_time=close_time,
-            ))
-        return candles[-HISTORY_CANDLES:]
+            seeds.append((close_time, _dec(k[4])))
+        return seeds
 
     def current_price(self, symbol: str) -> Decimal:
         """Текущая цена символа (для пересчёта количества при отказе -4164)."""
@@ -167,10 +165,18 @@ class BinanceFutures:
             return False
 
     def usdt_balance(self) -> Decimal:
-        balances = self._rest.futures_account_balance_v3().data()
-        for b in balances:
+        """Баланс кошелька USDT."""
+        for b in self._rest.futures_account_balance_v3().data():
             if getattr(b, "asset", "") == "USDT":
                 return _dec(b.balance)
+        return Decimal("0")
+
+    def available_usdt(self) -> Decimal:
+        """Доступный (свободный) баланс USDT — из него считается позиция."""
+        for b in self._rest.futures_account_balance_v3().data():
+            if getattr(b, "asset", "") == "USDT":
+                avail = getattr(b, "available_balance", None)
+                return _dec(avail) if avail is not None else _dec(b.balance)
         return Decimal("0")
 
     def cancel_all_orders(self, symbol: str) -> None:

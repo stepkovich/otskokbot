@@ -1,14 +1,20 @@
 """Исполнитель решений движка: ордера, комиссии, записи сделок, телеграм.
 
-Каждая сделка логируется (время, монета, причина входа, цена входа, причина
-выхода, результат в %) и отправляется в Telegram.
+Размер позиции — доля доступного капитала (по умолчанию 1/10, как в
+оригинале исследования), но не меньше минимальной суммы ордера биржи.
+
+Каждая сделка логируется (время, монета, причина входа, цена входа,
+причина выхода, результат в %) и отправляется в Telegram.
+
+Работает в выделенном потоке обработки: REST-вызовы SDK блокирующие,
+на цикл событий WebSocket они влиять не должны.
 """
 
 import logging
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Callable, Dict
+from typing import Callable, Dict, Optional
 
 from binance_common.errors import Error as BinanceError
 
@@ -18,7 +24,7 @@ from .models import (
     SymbolFilters,
     TradeRecord,
     compute_result_pct,
-    quantize_qty_up,
+    quantize_qty_floor,
 )
 from .strategy import StrategyEngine
 from .telegram import TelegramNotifier
@@ -35,12 +41,14 @@ class Executor:
         notifier: TelegramNotifier,
         engines: Dict[str, StrategyEngine],
         filters: Dict[str, SymbolFilters],
+        position_fraction: Decimal,
         on_state_change: Callable[[], None],
     ) -> None:
         self.exchange = exchange
         self.notifier = notifier
         self.engines = engines
         self.filters = filters
+        self.position_fraction = position_fraction
         self.on_state_change = on_state_change
 
     # ------------------------------------------------------------------ #
@@ -61,16 +69,36 @@ class Executor:
     #  Вход
     # ------------------------------------------------------------------ #
 
-    def _entry_qty(self, symbol: str, price: Decimal) -> Decimal:
-        """Минимальная сумма ордера по монете (ответ биржи), округление по шагу."""
+    def _entry_qty(self, symbol: str, price: Decimal) -> Optional[Decimal]:
+        """Количество для входа: доля доступного баланса, вниз по шагу.
+
+        None — если после округления позиция меньше минимальной суммы
+        ордера биржи (входить нет смысла, биржа его отклонит).
+        """
         f = self.filters[symbol]
-        return quantize_qty_up(f.min_notional / price, f.step_size, f.min_qty)
+        notional = self.exchange.available_usdt() * self.position_fraction
+        qty = quantize_qty_floor(notional / price, f.step_size)
+        if qty < f.min_qty or qty * price < f.min_notional:
+            return None
+        return qty
 
     def _enter(self, symbol: str, action: EngineAction) -> None:
         engine = self.engines[symbol]
         placed_at = int(time.time() * 1000)
         price_hint = action.ref_price
         qty = self._entry_qty(symbol, price_hint)
+
+        if qty is None:
+            engine.on_order_failed(action.kind)
+            logger.error(
+                "%s: вход (%s) пропущен — доля капитала ниже минимального ордера",
+                symbol, action.kind.value,
+            )
+            self.notifier.send(
+                f"⚠️ {symbol}: вход ({action.kind.value}) пропущен — размер позиции "
+                f"ниже минимального ордера биржи"
+            )
+            return
 
         resp = None
         for attempt in (1, 2):
@@ -82,10 +110,16 @@ class Executor:
                     # цена ушла вверх — пересчитать количество по текущей цене
                     price_hint = self.exchange.current_price(symbol)
                     qty = self._entry_qty(symbol, price_hint)
+                    if qty is None:
+                        engine.on_order_failed(action.kind)
+                        logger.error("%s: вход пропущен — пересчёт ниже минимума", symbol)
+                        return
                     continue
                 engine.on_order_failed(action.kind)
                 logger.error("Вход %s %s отклонён биржей: %s", symbol, action.kind.value, e)
-                self.notifier.send(f"⚠️ {symbol}: вход ({action.kind.value}) отклонён биржей: {e}")
+                self.notifier.send(
+                    f"⚠️ {symbol}: вход ({action.kind.value}) отклонён биржей: {e}"
+                )
                 return
 
         if resp is None:  # не исполнен
@@ -117,14 +151,16 @@ class Executor:
             resp = self.exchange.market_sell(symbol, deal.qty)
         except BinanceError as e:
             logger.error("Выход %s %s отклонён биржей: %s", symbol, action.kind.value, e)
-            self.notifier.send(f"⚠️ {symbol}: выход ({action.exit_reason.value}) отклонён биржей: {e}")
-            # вернуть сделку: выход повторится на следующей свече
+            self.notifier.send(
+                f"⚠️ {symbol}: выход ({action.exit_reason.value}) отклонён биржей: {e}"
+            )
+            # вернуть сделку: выход повторится по следующей свече или таймеру
             engine.state.deals[action.kind.value] = action.deal
             return
 
         fill = self.exchange.query_fill(symbol, int(resp.order_id))
         if fill.qty <= 0 or fill.avg_price <= 0:
-            logger.error("%s: пустое исполнение выхода — повтор на следующей свече", symbol)
+            logger.error("%s: пустое исполнение выхода — повтор позже", symbol)
             engine.state.deals[action.kind.value] = action.deal
             return
 

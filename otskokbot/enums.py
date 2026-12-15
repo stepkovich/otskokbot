@@ -27,19 +27,10 @@ class ExitReason(str, Enum):
 
 
 class CoinPhase(str, Enum):
-    """Фаза автомата состояния монеты."""
+    """Фаза монеты: активные сделки или пауза после выхода."""
 
     IDLE = "IDLE"
-    WAIT_FIRST = "WAIT_FIRST"
     ACTIVE_FIRST = "ACTIVE_FIRST"
-    WAIT_CASCADE = "WAIT_CASCADE"
     ACTIVE_FIRST_AND_CASCADE = "ACTIVE_FIRST_AND_CASCADE"
     ACTIVE_CASCADE = "ACTIVE_CASCADE"
     PAUSED = "PAUSED"
-
-
-class ActionType(str, Enum):
-    """Тип действия, возвращаемого движком стратегии."""
-
-    ENTER = "ENTER"
-    EXIT = "EXIT"

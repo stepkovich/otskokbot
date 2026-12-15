@@ -1,20 +1,31 @@
-"""Бектест стратегии «Отскок» на реальных минутных свечах Binance.
+"""Бектест «Отскок» (оригинальная конфигурация) на официальных архивах Binance.
 
-Использует ТЕ ЖЕ САМЫЕ модули бота — otskokbot.strategy.StrategyEngine и
-otskokbot.candles.CandleStore — т.е. проверяется ровно та логика, что
-крутится в бою. Отличия от бота только в источнике свечей (архив вместо
-WebSocket) и в исполнителе (симуляция вместо биржи):
+Использует ТЕ ЖЕ модули, что и живой бот (otskokbot.strategy.StrategyEngine),
+поэтому проверяется ровно та логика, что крутится в бою. Отличия от бота
+только в источнике свечей и исполнителе:
 
-- вход: рыночный ордер сразу после закрытия зелёной свечи-подтверждения ->
-  цена исполнения = open СЛЕДУЮЩЕЙ свечи (в бою это первый тик после закрытия);
-- выход: аналогично, open свечи, следующей за триггерной;
-- комиссия тейкера 0.05% за сторону (VIP0 USDT-M), позиция ~100 USDT —
-  на процентный результат размер позиции не влияет (комиссии пропорциональны).
+- свечи МИНУТНЫЕ из архивов data.binance.vision (живой бот собирает
+  секундные из aggTrade — секундных архивов у фьючерсов нет);
+- исполнение: --fill close — по закрытию триггерной свечи (как живой бот
+  на секундных данных), --fill open — по open следующей свечи
+  (консервативная модель для минутной гранулярности);
+- комиссия тейкера 0.05% за сторону (VIP0 USDT-M), позиция — доля 1/10
+  доступного капитала, как в оригинале исследования.
 
-Запуск: python backtest/run_backtest.py
+Вход — сразу по сигналу (без зелёной свечи и дна суток — конфигурация
+владельца от 2026-12-16), часы 12/14/15/21 UTC не торгуем, каскад —
+повторный сигнал в течение 30 минут от первого, пауза 20 минут,
+выходы 1,5/0,7 и 2/1, тайм-аут 15 минут по часам.
+
+Запуск:
+  python backtest/run_backtest.py                     # корзина всех скачанных символов
+  python backtest/run_backtest.py --tag research \
+      --data backtest/data/research --start 2024-11-01 --end 2026-12-01
 """
 
+import argparse
 import csv
+import json
 import logging
 import statistics
 import sys
@@ -24,224 +35,57 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+BASE = Path(__file__).resolve().parent
+ROOT = BASE.parent
 sys.path.insert(0, str(ROOT))
 
-from otskokbot.candles import CandleStore  # noqa: E402
 from otskokbot.models import Candle, Fill, compute_result_pct  # noqa: E402
-from otskokbot.strategy import StrategyEngine  # noqa: E402
+from otskokbot.strategy import (  # noqa: E402
+    BLOCKED_HOURS_UTC,
+    StrategyEngine,
+)
 
-BASE = Path(__file__).resolve().parent
 DATA = BASE / "data" / "klines"
-RESULTS = BASE / "results"
+RESULTS = BASE / "results" / "basket"
 
-WARMUP_DAY = "2026-12-07"
-EVAL_DAYS = [
-    "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11",
-    "2026-12-12", "2026-12-13", "2026-12-14",
-]
-NOTIONAL = Decimal("100")   # размер позиции для абсолютных комиссий (на % не влияет)
-TAKER_FEE = Decimal("0.0005")  # 0.05% за сторону
-
-# Прочтение фильтра «дно суток»: low (минимум цены, как в боте) или close
-# (минимальное закрытие за 24 ч — альтернативное прочтение ТЗ).
-LOW_MODE = "low"
-for _arg in sys.argv[1:]:
-    if _arg == "--low-mode=close":
-        LOW_MODE = "close"
-
-
-# --------------------------------------------------------------------- #
-#  Быстрое хранилище: то же окно 1440 свечей, но дно суток за O(1)
-#  (монотонная очередь), иначе 10 млн свечей x 1440 сканирований)
-# --------------------------------------------------------------------- #
-
-class FastStore(CandleStore):
-    """Клон CandleStore c инкрементальными минимумами окна. Логика идентична."""
-
-    def __init__(self, symbol: str) -> None:
-        super().__init__(symbol)
-        self._n = 0
-        self._lows: deque = deque()    # (порядковый индекс, low), low возрастает
-        self._closes: deque = deque()   # то же для закрытий (вариант «дно по close»)
-
-    def merge_history(self, candles) -> None:
-        super().merge_history(candles)
-        self._n = len(self._candles)
-        self._lows = deque()
-        self._closes = deque()
-        for i, c in enumerate(self._candles):
-            while self._lows and self._lows[-1][1] >= c.low:
-                self._lows.pop()
-            self._lows.append((i, c.low))
-            while self._closes and self._closes[-1][1] >= c.close:
-                self._closes.pop()
-            self._closes.append((i, c.close))
-
-    def append_closed(self, candle: Candle) -> bool:
-        if self._candles and candle.open_time <= self._candles[-1].open_time:
-            return False
-        maxlen = self._candles.maxlen
-        dropped = None
-        if maxlen and len(self._candles) == maxlen:
-            dropped = self._n - maxlen  # порядковый индекс выпадающей свечи
-        self._candles.append(candle)
-        self._n += 1
-        if dropped is not None:
-            if self._lows and self._lows[0][0] == dropped:
-                self._lows.popleft()
-            if self._closes and self._closes[0][0] == dropped:
-                self._closes.popleft()
-        while self._lows and self._lows[-1][1] >= candle.low:
-            self._lows.pop()
-        self._lows.append((self._n - 1, candle.low))
-        while self._closes and self._closes[-1][1] >= candle.close:
-            self._closes.pop()
-        self._closes.append((self._n - 1, candle.close))
-        return True
-
-    def context(self, candle: Candle):
-        prev_close = None
-        if len(self._candles) >= 2 and self._candles[-1].open_time == candle.open_time:
-            prev_close = self._candles[-2].close
-        low_24h = self._lows[0][1] if self._lows else None
-        return prev_close, low_24h
-
-    def min_close(self):
-        """Минимальное закрытие за окно 24 ч (вариант прочтения ТЗ)."""
-        return self._closes[0][1] if self._closes else None
-
-
-# --------------------------------------------------------------------- #
-#  Подсчёт событий движка из его же логов (воронка сигнал -> сделка)
-# --------------------------------------------------------------------- #
-
-class Funnel:
-    PATTERNS = {
-        "сигнал падения 4%/5мин": "sig_new",
-        "запрещённый час": "hour_block",
-        "вход отменён": "confirm_dead",
-        "каскадный сигнал": "cascade_sig",
-        "каскадного подтверждения": "cascade_dead",
-    }
-
-    def __init__(self) -> None:
-        self.counts = Counter()
-
-    def attach(self) -> None:
-        class _H(logging.Handler):
-            def emit(h, record):
-                msg = record.getMessage()
-                for pat, key in Funnel.PATTERNS.items():
-                    if pat in msg:
-                        self.counts[key] += 1
-                        break
-
-        log = logging.getLogger("otskokbot.strategy")
-        log.setLevel(logging.INFO)
-        log.propagate = False
-        log.addHandler(_H())
+TAKER_FEE = Decimal("0.0005")   # 0.05% за сторону
+DROP_K = Decimal("0.96")
+POSITION_FRACTION = Decimal("0.1")  # 1/10 капитала, как в оригинале
+START_EQUITY = Decimal("1000")
 
 
 # --------------------------------------------------------------------- #
 #  Данные
 # --------------------------------------------------------------------- #
 
-def load_symbol(symbol: str):
-    """Все свечи 8 дней одного символа, отсортированные и без дублей."""
-    by_time = {}
-    for date in [WARMUP_DAY] + EVAL_DAYS:
-        path = DATA / symbol / f"{symbol}-1m-{date}.zip"
-        if not path.exists():
-            return None
+def iter_rows(symbol: str, data_dir: Path):
+    """Все минутные свечи символа по порядку: (ot, open, high, low, close, ct).
+
+    Поддерживает и дневные, и месячные архивы (<SYM>-1m-YYYY-MM-DD.zip и
+    <SYM>-1m-YYYY-MM.zip) — файлы читаются по имени, дубли открытого
+    времени отбрасываются.
+    """
+    files = sorted(data_dir.glob(f"{symbol}/{symbol}-1m-*.zip"))
+    if not files:
+        return
+    seen_last = None
+    for path in files:
         with zipfile.ZipFile(path) as z:
-            name = z.namelist()[0]
-            text = z.read(name).decode("ascii")
-        lines = text.splitlines()
-        for row in lines:
+            text = z.read(z.namelist()[0]).decode("ascii")
+        for row in text.splitlines():
             parts = row.split(",")
             if not parts or not parts[0].isdigit():
                 continue  # заголовок или пустая строка
             ot = int(parts[0])
-            by_time[ot] = (
-                ot,
-                Decimal(parts[1]), Decimal(parts[2]),
-                Decimal(parts[3]), Decimal(parts[4]),
-                int(parts[6]),
-            )
-    return [by_time[t] for t in sorted(by_time)]
-
-
-def to_candle(t) -> Candle:
-    return Candle(
-        open_time=t[0], open=t[1], high=t[2], low=t[3], close=t[4], close_time=t[5],
-    )
-
-
-# --------------------------------------------------------------------- #
-#  Прогон одного символа
-# --------------------------------------------------------------------- #
-
-def run_symbol(symbol: str, trades: list, raw_signals: Counter) -> None:
-    data = load_symbol(symbol)
-    if not data or len(data) < 1446:  # прогрев 1440 + 6 свечей истории
-        return
-    store = FastStore(symbol)
-    store.merge_history([to_candle(t) for t in data[:1440]])
-    engine = StrategyEngine(symbol)
-    seq = 0
-
-    for i in range(1440, len(data)):
-        candle = to_candle(data[i])
-        if not store.append_closed(candle):
-            continue
-        prev_close, low_24h = store.context(candle)
-        if LOW_MODE == "close":
-            low_24h = store.min_close()
-        close_5m = store.close_5m_ago()
-
-        # сырой сигнал (до фильтров движка) — для воронки
-        if close_5m is not None and candle.close <= close_5m * Decimal("0.96"):
-            raw_signals[symbol] += 1
-
-        actions = engine.process_closed_candle(candle, prev_close, low_24h, close_5m)
-
-        for act in actions:
-            nxt = data[i + 1] if i + 1 < len(data) else None
-            fill_price = nxt[1] if nxt else act.ref_price  # open следующей свечи
-            if act.is_entry:
-                seq += 1
-                qty = (NOTIONAL / fill_price)
-                fee = (fill_price * qty * TAKER_FEE)
-                engine.on_fill(
-                    act.kind,
-                    Fill(order_id=seq, qty=qty, avg_price=fill_price, fee=fee),
-                    entry_candle_close_time=act.candle_close_time,
-                )
-            else:
-                deal = act.deal
-                exit_fee = fill_price * deal.qty * TAKER_FEE
-                # арифметика — та же функция, что в боте (с комиссиями)
-                net = compute_result_pct(
-                    deal.entry_price, fill_price, deal.qty, deal.entry_fee, exit_fee
-                )
-                gross = (
-                    (fill_price - deal.entry_price) / deal.entry_price * 100
-                ).quantize(Decimal("0.01"))
-                trades.append({
-                    "symbol": symbol,
-                    "kind": act.kind.value,
-                    "entry_time": ms_utc(deal.entry_candle_close_time),
-                    "exit_time": ms_utc(act.candle_close_time),
-                    "entry_price": deal.entry_price,
-                    "exit_price": fill_price,
-                    "exit_reason": act.exit_reason.value,
-                    "hold_min": (act.candle_close_time - deal.entry_candle_close_time) / 60000,
-                    "gross_pct": gross,
-                    "net_pct": net,
-                    "fee_pct": (gross - net).quantize(Decimal("0.01")),
-                })
-                engine.on_exit_fill(act.kind, act.candle_close_time)
+            ct = int(parts[6])
+            if ot > 10 ** 14:  # часть архивов в микросекундах
+                ot //= 1000
+                ct //= 1000
+            if seen_last is not None and ot <= seen_last:
+                continue
+            seen_last = ot
+            yield ot, Decimal(parts[1]), Decimal(parts[2]), Decimal(
+                parts[3]), Decimal(parts[4]), ct
 
 
 def ms_utc(ms: int) -> str:
@@ -249,134 +93,265 @@ def ms_utc(ms: int) -> str:
 
 
 # --------------------------------------------------------------------- #
+#  Прогон
+# --------------------------------------------------------------------- #
+
+def run_symbol(symbol: str, data_dir: Path, start_ms: int, end_ms: int,
+               fill_mode: str, trades: list, funnel: Counter,
+               stats: dict) -> None:
+    """Прогон одного символа. equity — список для мутации из замыканий."""
+    engine = StrategyEngine(symbol)
+    # закрытия предыдущих свечей (ct, close): опора «5 минут назад» —
+    # по ВРЕМЕНИ, как в живом фиде (SecondFeed.ref_close_5m_ago),
+    # а не по счёту свечей: пропуски минут не искажают окно
+    closes: deque = deque(maxlen=8)
+    seq = 0
+    equity = [float(START_EQUITY)]    # капитал в USDT (позиция = 1/10)
+
+    def enter(kind, price, ct):
+        nonlocal seq
+        seq += 1
+        qty = Decimal(str(equity[0] * float(POSITION_FRACTION))) / price
+        engine.on_fill(
+            kind,
+            Fill(order_id=seq, qty=qty, avg_price=price, fee=price * qty * TAKER_FEE),
+            entry_candle_close_time=ct,
+        )
+
+    def exit_deal(act, price):
+        deal = act.deal
+        exit_fee = price * deal.qty * TAKER_FEE
+        net = compute_result_pct(deal.entry_price, price, deal.qty,
+                                 deal.entry_fee, exit_fee)
+        equity[0] += (float(price) - float(deal.entry_price)) * float(deal.qty) \
+            - float(deal.entry_fee) - float(exit_fee)
+        trades.append({
+            "symbol": symbol, "kind": act.kind.value,
+            "entry_time": ms_utc(deal.entry_candle_close_time),
+            "exit_time": ms_utc(act.candle_close_time),
+            "entry_price": str(deal.entry_price), "exit_price": str(price),
+            "exit_reason": act.exit_reason.value,
+            "hold_min": (act.candle_close_time - deal.entry_candle_close_time) / 60000,
+            "net_pct": str(net),
+        })
+        engine.on_exit_fill(act.kind, act.candle_close_time)
+
+    for ot, o, h, l, c, ct in iter_rows(symbol, data_dir):
+        stats["candles"] += 1
+        if stats["first_ct"] is None or ct < stats["first_ct"]:
+            stats["first_ct"] = ct
+        if stats["last_ct"] is None or ct > stats["last_ct"]:
+            stats["last_ct"] = ct
+        if ct >= end_ms:
+            break
+        if ct < start_ms:
+            closes.append((ct, c))
+            continue
+
+        # 1) отложенное исполнение по open ЭТОЙ свечи (режим open)
+        if fill_mode == "open" and stats["pending"]:
+            for act in stats["pending"]:
+                if act.is_entry:
+                    enter(act.kind, o, act.candle_close_time)
+                else:
+                    exit_deal(act, o)
+            stats["pending"] = []
+
+        # 2) опора «5 минут назад» (по времени, как в живом фиде)
+        #    и сырой сигнал (для воронки)
+        ref = None
+        for prev_ct, prev_close in reversed(closes):
+            if prev_ct <= ct - 300_000:
+                ref = prev_close
+                break
+        if ref is not None and c <= ref * DROP_K:
+            funnel["raw"] += 1
+            if (ct // 3_600_000) % 24 in BLOCKED_HOURS_UTC:
+                funnel["hour_block"] += 1
+
+        # 3) решение движка по этой свече
+        candle = Candle(open_time=ot, open=o, high=h, low=l, close=c, close_time=ct)
+        actions = engine.process_closed_candle(candle, ref)
+        for act in actions:
+            if fill_mode == "close":
+                if act.is_entry:
+                    enter(act.kind, c, act.candle_close_time)
+                else:
+                    exit_deal(act, c)
+            else:
+                stats["pending"].append(act)
+
+        closes.append((ct, c))
+
+    # хвостовые отложенные выходы (режим open) — по цене закрытия триггера
+    if fill_mode == "open":
+        for act in stats["pending"]:
+            if not act.is_entry:
+                exit_deal(act, act.ref_price)
+        stats["pending"] = []
+
+
+# --------------------------------------------------------------------- #
 #  Отчёт
 # --------------------------------------------------------------------- #
 
-def report(trades: list, funnel: Counter, raw_total: int, n_symbols: int) -> str:
+def build_report(trades: list, funnel: Counter, meta: dict) -> str:
     lines = []
-    days = len(EVAL_DAYS)
     p = lines.append
-
-    p("=" * 64)
-    p(f"БЕКТЕСТ «Отскок»: {EVAL_DAYS[0]} .. {EVAL_DAYS[-1]} ({days} дней)")
-    p(f"Дно суток: минимум {'LOW' if LOW_MODE == 'low' else 'CLOSE'} за 24 ч, допуск 0,2%")
-    p(f"Символов в прогоне: {n_symbols}")
-    p("=" * 64)
+    p("=" * 68)
+    p("БЕКТЕСТ «Отскок» — оригинальная конфигурация (вход сразу по сигналу)")
+    p(f"Окно: {meta['start']} .. {meta['end']} UTC, исполнение: {meta['fill']}")
+    p(f"Символов: {meta['symbols']}, свечей: {meta['candles']}, "
+      f"прогон {meta['seconds']} c")
+    p("=" * 68)
 
     if not trades:
-        p("Сделок нет.")
-        p("")
-        _funnel_lines(p, funnel, raw_total, 0)
+        p("СДЕЛОК НЕТ.")
+        p(f"Сырых сигналов 4%/5мин: {funnel['raw']} "
+          f"(отсечено запрещёнными часами: {funnel['hour_block']})")
         return "\n".join(lines)
 
-    nets = [t["net_pct"] for t in trades]
-    gross = [t["gross_pct"] for t in trades]
-    wins = [t for t in trades if t["net_pct"] > 0]
-    losers = [t for t in trades if t["net_pct"] <= 0]
+    nets = [Decimal(t["net_pct"]) for t in trades]
+    n_first = sum(1 for t in trades if t["kind"] == "первый")
+    n_casc = sum(1 for t in trades if t["kind"] != "первый")
+    wins = sum(1 for x in nets if x > 0)
+    days = meta["days"]
 
-    p(f"Сделок всего: {len(trades)}  =>  в среднем {len(trades)/days:.1f} в день")
-    p(f"  первый вход: {sum(1 for t in trades if 'первый' in t['kind'])}")
-    p(f"  каскад:      {sum(1 for t in trades if 'второй' in t['kind'])}")
-    p("")
-    p("Причина выхода:")
-    for reason, cnt in Counter(t["exit_reason"] for t in trades).most_common():
-        p(f"  {reason}: {cnt} ({cnt*100//len(trades)}%)")
-    p("")
-    avg_net = sum(nets) / len(nets)
-    avg_gross = sum(gross) / len(gross)
-    avg_fee = sum((t["fee_pct"] for t in trades), Decimal(0)) / len(trades)
-    p(f"Winrate (net): {len(wins)*100//len(trades)}%  "
-      f"({len(wins)} прибыльных / {len(losers)} убыточных)")
-    p(f"Средний результат: net {avg_net:+.2f}%  (gross {avg_gross:+.2f}%, комиссии ~{avg_fee:.2f}%)")
-    p(f"Медиана: net {statistics.median(nets):+.2f}%")
-    p(f"Лучшая: {max(nets):+.2f}%   Худшая: {min(nets):+.2f}%")
-    p(f"Суммарно за {days} дн.: net {sum(nets):+.2f}% суммарно по всем сделкам")
-    p(f"Среднее время в сделке: {sum(t['hold_min'] for t in trades)/len(trades):.0f} мин")
+    p(f"Сделок: {len(trades)}  =>  в среднем {len(trades)/days:.1f} в день")
+    p(f"  первый вход: {n_first}, каскад: {n_casc}")
+    p(f"Winrate (net): {wins*100//len(trades)}%  ({wins}/{len(trades)})")
+    p(f"Средняя net: {sum(nets)/len(nets):+.3f}%   медиана: {statistics.median(nets):+.2f}%   "
+      f"лучшая: {max(nets):+.2f}%   худшая: {min(nets):+.2f}%")
+    p(f"Сумма на мин-номинал: {sum(nets):+.1f} п.п. за {days:.0f} дн.")
 
-    # по дням
-    p("")
-    p("Сделки по дням:")
-    by_day = Counter(t["entry_time"][:10] for t in trades)
-    for d in EVAL_DAYS:
-        p(f"  {d}: {by_day.get(d, 0)}")
+    # на капитал: позиция 1/10, сложный процент
+    equity, peak, dd = float(START_EQUITY), float(START_EQUITY), 0.0
+    for x in nets:
+        equity *= 1 + float(x) / 100 * float(POSITION_FRACTION)
+        peak = max(peak, equity)
+        dd = max(dd, peak - equity)
+    p(f"На капитал (позиция 1/10, сложный %): {(equity/float(START_EQUITY)-1)*100:+.1f}% "
+      f"за {days:.0f} дн., макс. просадка {dd/float(START_EQUITY)*100:.1f} п.п.")
 
-    # разрывы между сделками
     p("")
-    times = sorted(t["entry_time"] for t in trades)
-    gaps_min = [
-        (datetime.strptime(b, "%Y-%m-%d %H:%M") - datetime.strptime(a, "%Y-%m-%d %H:%M")).total_seconds() / 60
-        for a, b in zip(times, times[1:])
-    ]
-    if gaps_min:
-        p(f"Разрыв между сделками: медиана {statistics.median(gaps_min):.0f} мин, "
-          f"макс {max(gaps_min)/60:.1f} ч")
+    p("Причины выхода: " + ", ".join(
+        f"{k} {v}" for k, v in Counter(t["exit_reason"] for t in trades).most_common()))
+    p(f"Среднее удержание: {sum(t['hold_min'] for t in trades)/len(trades):.1f} мин")
 
     # параллельность
     events = []
     for t in trades:
         events.append((t["entry_time"], 1))
         events.append((t["exit_time"], -1))
-    events.sort(key=lambda e: (e[0], e[1]))
+    events.sort()
     cur = mx = 0
     for _, delta in events:
         cur += delta
         mx = max(mx, cur)
     p(f"Максимум позиций одновременно: {mx}")
 
-    # топ символов
+    # по дням
+    p("")
+    p("Сделок по дням (топ-10):")
+    by_day = Counter(t["entry_time"][:10] for t in trades)
+    for d, cnt in by_day.most_common(10):
+        p(f"  {d}: {cnt}")
+
+    # топ монет
     p("")
     p("Топ-10 монет по числу сделок:")
     for sym, cnt in Counter(t["symbol"] for t in trades).most_common(10):
-        sym_nets = [t["net_pct"] for t in trades if t["symbol"] == sym]
-        p(f"  {sym}: {cnt} сделок, net {sum(sym_nets)/cnt:+.2f}% в среднем")
+        sym_nets = [Decimal(t["net_pct"]) for t in trades if t["symbol"] == sym]
+        p(f"  {sym:16s} {cnt:3d} сделок, средняя {sum(sym_nets)/cnt:+.2f}%, "
+          f"сумма {sum(sym_nets):+.1f}")
 
-    # воронка
     p("")
-    _funnel_lines(p, funnel, raw_total, len(trades))
+    p(f"Воронка: сырых сигналов {funnel['raw']}, "
+      f"отсечено часами 12/14/15/21 UTC {funnel['hour_block']}, "
+      f"входов {len(trades)}")
     return "\n".join(lines)
-
-
-def _funnel_lines(p, funnel: Counter, raw_total: int, n_trades: int) -> None:
-    p("Воронка движка:")
-    p(f"  сырой сигнал 4%/5мин:             {raw_total}")
-    p(f"  отсечено запрещённым часом UTC:   {funnel['hour_block']}")
-    p(f"  новых циклов «ждём зелёную»:       {funnel['sig_new']}")
-    p(f"  зелёной за 10 мин нет — отмена:   {funnel['confirm_dead']}")
-    p(f"  каскадных сигналов:               {funnel['cascade_sig']} (подтверждение умерло: {funnel['cascade_dead']})")
-    p(f"  итого входов в сделку:            {n_trades}")
 
 
 def main() -> None:
     logging.getLogger("otskokbot").setLevel(logging.WARNING)
-    funnel = Funnel()
-    funnel.attach()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default=str(DATA), help="каталог с зипами по символам")
+    ap.add_argument("--start", default=None, help="ISO-дата начала оценки (UTC)")
+    ap.add_argument("--end", default=None, help="ISO-дата конца оценки (UTC)")
+    ap.add_argument("--fill", choices=["close", "open"], default="close")
+    ap.add_argument("--tag", default="basket", help="имя подпапки результатов")
+    args = ap.parse_args()
 
-    symbols = sorted(
-        d.name for d in DATA.iterdir() if d.is_dir()
-        and (d / f"{d.name}-1m-{WARMUP_DAY}.zip").exists()
-        and all((d / f"{d.name}-1m-{day}.zip").exists() for day in EVAL_DAYS)
-    )
-    print(f"Символов к прогону: {len(symbols)}")
+    data_dir = Path(args.data)
+    out_dir = RESULTS.parent / args.tag if args.tag != "basket" else RESULTS
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def to_ms(s):
+        if not s:
+            return None
+        return int(datetime.strptime(s, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc).timestamp() * 1000)
+
+    start_ms = to_ms(args.start)
+    end_ms = to_ms(args.end)
+
+    symbols = sorted(d.name for d in data_dir.iterdir() if d.is_dir()
+                     and any(d.glob(f"{d.name}-1m-*.zip")))
+    if not symbols:
+        print(f"В {data_dir} нет данных", file=sys.stderr)
+        return
+    print(f"Символов к прогону: {len(symbols)}, данные: {data_dir}, "
+          f"исполнение: {args.fill}")
 
     trades: list = []
-    raw_signals: Counter = Counter()
+    funnel: Counter = Counter()
+    stats = {"first_ct": None, "last_ct": None, "candles": 0, "pending": []}
+    import time as _time
+    t0 = _time.time()
+
     for i, sym in enumerate(symbols):
-        run_symbol(sym, trades, raw_signals)
+        run_symbol(sym, data_dir, start_ms or 0, end_ms or (1 << 62),
+                   args.fill, trades, funnel, stats)
         if (i + 1) % 100 == 0:
             print(f"  {i+1}/{len(symbols)}, сделок: {len(trades)}")
 
-    RESULTS.mkdir(exist_ok=True)
-    out = report(trades, funnel.counts, sum(raw_signals.values()), len(symbols))
-    print(out)
+    first_ct, last_ct, candles = stats["first_ct"], stats["last_ct"], stats["candles"]
 
-    with open(RESULTS / f"summary_{LOW_MODE}.txt", "w", encoding="utf-8") as f:
-        f.write(out + "\n")
-    if trades:
-        with open(RESULTS / f"trades_{LOW_MODE}.csv", "w", newline="", encoding="utf-8") as f:
+    # окно оценки по данным (для дней оценки)
+    win_start = datetime.fromtimestamp(
+        (start_ms or first_ct) / 1000, tz=timezone.utc)
+    win_end = datetime.fromtimestamp(
+        (end_ms or last_ct) / 1000, tz=timezone.utc)
+    days = max((win_end - win_start).total_seconds() / 86400, 1e-9)
+
+    meta = {
+        "start": win_start.strftime("%Y-%m-%d %H:%M"),
+        "end": win_end.strftime("%Y-%m-%d %H:%M"),
+        "fill": args.fill,
+        "symbols": len(symbols),
+        "candles": candles,
+        "days": days,
+        "seconds": round(_time.time() - t0, 1),
+    }
+    report = build_report(trades, funnel, meta)
+    print(report)
+    (out_dir / "summary.txt").write_text(report + "\n", encoding="utf-8")
+
+    with open(out_dir / "trades.csv", "w", newline="", encoding="utf-8") as f:
+        if trades:
             w = csv.DictWriter(f, fieldnames=list(trades[0].keys()))
             w.writeheader()
             w.writerows(trades)
-        print(f"\nCSV: {RESULTS / ('trades_' + LOW_MODE + '.csv')}")
+
+    with open(out_dir / "stats.json", "w", encoding="utf-8") as f:
+        json.dump({
+            "window": meta, "funnel": dict(funnel),
+            "n_trades": len(trades),
+            "n_first": sum(1 for t in trades if t["kind"] == "первый"),
+            "n_cascade": sum(1 for t in trades if t["kind"] != "первый"),
+            "trades": trades,
+        }, f, ensure_ascii=False)
+    print(f"\nРезультаты: {out_dir}")
 
 
 if __name__ == "__main__":
