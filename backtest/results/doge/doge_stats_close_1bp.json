@@ -1,0 +1,117 @@
+{
+ "low_mode": "close",
+ "slip_bp": 1.0,
+ "rows": 3382020,
+ "gaps": 0,
+ "raw_signals": 1443,
+ "funnel": {
+  "sig_new": 426,
+  "confirm_dead": 415,
+  "cascade_sig": 5,
+  "cascade_dead": 5,
+  "hour_block": 264
+ },
+ "n_trades": 11,
+ "days": 2347.6249999884258,
+ "trades": [
+  {
+   "kind": "первый",
+   "entry_ms": 1596343379999,
+   "exit_ms": 1596343439999,
+   "entry_price": "0.0031643164",
+   "exit_price": "0.0032496750",
+   "reason": "прибыль",
+   "net_pct": "2.59"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1612038239999,
+   "exit_ms": 1612038299999,
+   "entry_price": "0.0223502348",
+   "exit_price": "0.0225817416",
+   "reason": "прибыль",
+   "net_pct": "0.93"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1614071459999,
+   "exit_ms": 1614071519999,
+   "entry_price": "0.0444814477",
+   "exit_price": "0.0422467749",
+   "reason": "убыток",
+   "net_pct": "-5.12"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1618665239999,
+   "exit_ms": 1618665299999,
+   "entry_price": "0.2510271002",
+   "exit_price": "0.2484551520",
+   "reason": "убыток",
+   "net_pct": "-1.12"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1620554759999,
+   "exit_ms": 1620554819999,
+   "entry_price": "0.4681668120",
+   "exit_price": "0.4764793473",
+   "reason": "прибыль",
+   "net_pct": "1.67"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1621786319999,
+   "exit_ms": 1621786439999,
+   "entry_price": "0.2762776250",
+   "exit_price": "0.2735426430",
+   "reason": "убыток",
+   "net_pct": "-1.09"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1667381579999,
+   "exit_ms": 1667382479999,
+   "entry_price": "0.1321232110",
+   "exit_price": "0.1337066280",
+   "reason": "время",
+   "net_pct": "1.10"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1680814499999,
+   "exit_ms": 1680814559999,
+   "entry_price": "0.0857385730",
+   "exit_price": "0.0859514040",
+   "reason": "убыток",
+   "net_pct": "0.15"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1685981159999,
+   "exit_ms": 1685981279999,
+   "entry_price": "0.0639363930",
+   "exit_price": "0.0653434650",
+   "reason": "прибыль",
+   "net_pct": "2.10"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1692126599999,
+   "exit_ms": 1692126779999,
+   "entry_price": "0.0696369630",
+   "exit_price": "0.0705629430",
+   "reason": "прибыль",
+   "net_pct": "1.23"
+  },
+  {
+   "kind": "первый",
+   "entry_ms": 1740435059999,
+   "exit_ms": 1740435419999,
+   "entry_price": "0.2099209900",
+   "exit_price": "0.2118688110",
+   "reason": "прибыль",
+   "net_pct": "0.83"
+  }
+ ]
+}
