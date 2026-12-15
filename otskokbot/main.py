@@ -84,6 +84,15 @@ class OtskokBot:
         self.queue: asyncio.Queue = asyncio.Queue()
         self.ready = False
         self._stop = False
+        self._ws_client: DerivativesTradingUsdsFutures = None
+
+    async def close(self) -> None:
+        """Аккуратно закрыть WebSocket-соединение и сессию."""
+        try:
+            if self._ws_client is not None:
+                await self._ws_client.websocket_streams.close_connection(close_session=True)
+        except Exception:
+            logger.warning("WS-соединение не закрылось штатно (не критично)")
 
     # ------------------------------------------------------------------ #
     #  Запуск
@@ -129,6 +138,7 @@ class OtskokBot:
             reconnect_attempts=10,
         )
         client = DerivativesTradingUsdsFutures(config_ws_streams=ws_config)
+        self._ws_client = client
         streams = [f"{s.lower()}@kline_1m" for s in symbols]
 
         await client.websocket_streams.create_connection()
@@ -313,6 +323,7 @@ async def amain() -> None:
                 await asyncio.sleep(10)
             except asyncio.CancelledError:
                 raise
+    await bot.close()
     save_state(bot.engines, config.state_path)
     logger.info("Бот остановлен, состояние сохранено")
 
