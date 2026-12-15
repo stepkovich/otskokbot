@@ -38,3 +38,7 @@ logs/
 .vscode/
 .DS_Store
 Thumbs.db
+state.json
+*.state
+reference/
+scripts/
