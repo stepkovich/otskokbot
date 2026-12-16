@@ -50,6 +50,8 @@ WARM_WORKERS = 8                 # потоков предзагрузки ис�
 PROCESSING_TICK_S = 0.25         # период таймера тайм-аутов
 SUBSCRIBE_CHUNK = 50              # стримов в одном SUBSCRIBE-сообщении
 SUBSCRIBE_ATTEMPTS = 6           # попыток добиться полной подписки
+RECONCILE_PERIOD_S = 300          # сверка позиций биржи с состоянием
+RECONCILE_PERIOD_S = 300          # сверка позиций биржи с состоянием
 
 
 def setup_logging() -> None:
@@ -135,8 +137,9 @@ class OtskokBot:
             on_state_change=lambda: save_state(self.engines, self.config.state_path),
         )
 
-        # Сверка позиций биржи с состоянием (защита от «осиротевших» позиций)
-        await self._reconcile_positions()
+        # Сверка позиций биржи с состоянием (защита от «осиротевших» позиций
+        # и от закрытых вне бота сделок — вручную, ликвидацией)
+        self._reconcile_positions()
 
         # Тёплый старт: опорные закрытия последних минут (ДО подключения
         # WS — чтобы к первому тику опора «5 минут назад» уже была)
@@ -180,8 +183,11 @@ class OtskokBot:
         self.ready = True
         logger.info("Тёплый старт завершён — бот в боевом режиме (секундные свечи)")
 
-        # Живём вечно; периодически пишем состояние, лечим подписки
+        # Живём вечно; периодически пишем состояние, лечим подписки,
+        # сверяем позиции биржи с состоянием
         last_persist = 0.0
+        last_reconcile = time.time()
+        loop = asyncio.get_running_loop()
         while not self._stop:
             await asyncio.sleep(10)
             if time.time() - last_persist > 60:
@@ -193,6 +199,11 @@ class OtskokBot:
                     self.queue.qsize(), active, len(self.feeds.get("BTCUSDT", SecondFeed("X"))),
                 )
                 await self._verify_subscriptions(streams)
+            if time.time() - last_reconcile > RECONCILE_PERIOD_S:
+                last_reconcile = time.time()
+                # сверка в отдельном потоке: REST блокирующий,
+                # приём тиков останавливать нельзя
+                await loop.run_in_executor(None, self._reconcile_positions)
 
     async def _warm_start(self, symbols: List[str]) -> None:
         """Опорные закрытия последних минут по всем монетам (REST)."""
@@ -359,21 +370,26 @@ class OtskokBot:
                 self.executor.execute(symbol, action)
 
     # ------------------------------------------------------------------ #
-    #  Сверка позиций при старте
+    #  Сверка позиций: при старте и периодически из пульса
     # ------------------------------------------------------------------ #
 
-    async def _reconcile_positions(self) -> None:
+    def _reconcile_positions(self) -> None:
         """Открытые позиции биржи против состояния.
 
-        Позиция без сделки в состоянии — «сирота»: закрывается рыночным
-        ордером (reduceOnly, чтобы не перевернуть позицию). Сделка без
-        позиции — внешнее закрытие: сделка снимается, ставится пауза.
+        Вызывается при старте и периодически из пульса (в отдельном
+        потоке). Позиция без сделки в состоянии — «сирота»: закрывается
+        рыночным ордером (reduceOnly, чтобы не перевернуть позицию).
+        Сделка без позиции — внешнее закрытие: сделка снимается,
+        ставится пауза. Совпадение выходящего ордера по времени со
+        сверкой безопасно: оба ордера reduceOnly, лишний получит -2022
+        и обработается штатно.
         """
         try:
             positions = self.exchange.positions()
         except Exception as e:
             logger.error("Сверка позиций не удалась: %s", e)
             return
+        anomalies = 0
         for p in positions:
             symbol = p.symbol
             amt = Decimal(str(p.position_amt))
@@ -381,9 +397,9 @@ class OtskokBot:
                 continue
             engine = self.engines[symbol]
             if engine.state.deals:
-                logger.info("%s: позиция %s сверена с состоянием", symbol, amt)
-                continue
+                continue  # сверено
             # сирота — закрыть
+            anomalies += 1
             try:
                 qty = abs(amt)
                 logger.warning("%s: позиция-сирота %s — закрываю", symbol, amt)
@@ -402,10 +418,13 @@ class OtskokBot:
             if not engine.state.deals:
                 continue
             if symbol not in pos_symbols:
+                anomalies += 1
                 logger.warning("%s: сделка без позиции — внешнее закрытие, снимаю сделку", symbol)
                 engine.state.deals.clear()
                 engine.state.pause_until = int(time.time() * 1000) + 20 * 60 * 1000
                 self.notifier.send(f"⚠️ {symbol}: позиция закрыта вне бота — сделки сняты")
+        if positions or anomalies:
+            logger.info("Сверка позиций: позиций %d, аномалий %d", len(positions), anomalies)
 
 
 async def amain() -> None:

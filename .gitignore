@@ -42,6 +42,4 @@ state.json
 *.state
 reference/
 scripts/
-
-# --- Бектест: скачанные свечи (272 МБ, не в гит) ---
 backtest/data/

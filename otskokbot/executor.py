@@ -23,6 +23,7 @@ from binance_common.errors import Error as BinanceError
 
 from .exchange import BinanceFutures
 from .models import (
+    Deal,
     EngineAction,
     SymbolFilters,
     TradeRecord,
@@ -180,6 +181,18 @@ class Executor:
             return
 
         exit_fee = self.exchange.order_commission(symbol, int(resp.order_id))
+
+        if fill.qty < deal.qty:
+            # Частичное исполнение выхода (тонкий стакан: демонет, свежие
+            # листинги): рыночный ордер исполняется не полностью, остаток
+            # гасится биржей. Найдено на GUAUSDT 2026-12-16 — выход первого
+            # входа исполнился на 60950 из 183543, остаток 122593 остался
+            # бы позицией без контроля. Исполненную часть фиксируем, из
+            # остатка собираем ту же сделку (уровни те же) — выход
+            # повторится по следующей свече или таймером тайм-аута.
+            self._exit_partial(symbol, action, deal, fill, exit_fee)
+            return
+
         record = TradeRecord(
             symbol=symbol,
             kind=deal.kind,
@@ -199,6 +212,59 @@ class Executor:
             "%s: ВЫХОД (%s) qty=%s avgPrice=%s вход=%s результат=%s%%",
             symbol, action.exit_reason.value, fill.qty, fill.avg_price,
             deal.entry_price, record.result_pct,
+        )
+
+    def _exit_partial(self, symbol: str, action: EngineAction,
+                      deal: Deal, fill, exit_fee: Decimal) -> None:
+        """Выход исполнен частично — исполненная часть в отчёт,
+        остаток обратно в сделку (выход повторится).
+
+        Комиссия входа делится пропорционально между исполненной частью
+        и остатком, чтобы суммарный отчёт не задваивал и не терял её.
+        Остаток меньше минимального ордера биржи не возвращается
+        (пыль — о ней только предупреждение).
+        """
+        engine = self.engines[symbol]
+        ratio = fill.qty / deal.qty
+        filled_fee = (deal.entry_fee * ratio).quantize(Decimal("0.00000001"))
+        record = TradeRecord(
+            symbol=symbol,
+            kind=deal.kind,
+            exit_reason=action.exit_reason,
+            entry_price=deal.entry_price,
+            exit_price=fill.avg_price,
+            qty=fill.qty,
+            entry_fee=filled_fee,
+            exit_fee=exit_fee,
+            result_pct=compute_result_pct(
+                deal.entry_price, fill.avg_price, fill.qty, filled_fee, exit_fee
+            ),
+        )
+        residual_qty = deal.qty - fill.qty
+        f = self.filters[symbol]
+        if residual_qty < f.min_qty or residual_qty * fill.avg_price < f.min_notional:
+            logger.warning(
+                "%s: выход исполнен на %s из %s, остаток %s ниже минимума биржи — "
+                "оставляем как есть (пыль)", symbol, fill.qty, deal.qty, residual_qty,
+            )
+            engine.on_exit_fill(action.kind, action.candle_close_time)
+            return
+
+        residual = deal.model_copy(update={
+            "qty": residual_qty,
+            "entry_fee": deal.entry_fee - filled_fee,
+        })
+        engine.state.deals[action.kind.value] = residual
+        engine.on_exit_fill(action.kind, action.candle_close_time)
+        self.notifier.send(record.telegram_text())
+        self.notifier.send(
+            f"⚠️ {symbol}: выход исполнен частично {fill.qty}/{deal.qty} — "
+            f"остаток {residual_qty} остаётся в сделке, выход повторится"
+        )
+        logger.warning(
+            "%s: ВЫХОД ЧАСТИЧНО (%s) qty=%s из %s avgPrice=%s, остаток %s в сделке",
+            symbol, action.exit_reason.value, fill.qty, deal.qty,
+            fill.avg_price, residual_qty,
         )
 
     # ------------------------------------------------------------------ #
