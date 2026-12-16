@@ -32,7 +32,7 @@ WS_STREAM_URLS = {
     BinanceMode.TESTNET: "wss://fstream.binancefuture.com",
 }
 
-# Доля доступного капитала на одну позицию (оригинал исследования: 1/10)
+# Доля баланса кошелька на одну позицию (оригинал исследования: 1/10)
 DEFAULT_POSITION_FRACTION = Decimal("0.1")
 
 

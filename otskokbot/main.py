@@ -109,7 +109,7 @@ class OtskokBot:
         symbols = sorted(filters)
         logger.info(
             "Символов к торговле (USDT-M, TRADING): %d, режим=%s, rest=%s ws=%s, "
-            "позиция=%s доступного капитала",
+            "позиция=%s баланса кошелька",
             len(symbols), self.config.mode.value, self.config.rest_url, self.config.ws_url,
             self.config.position_fraction,
         )

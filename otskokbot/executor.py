@@ -1,7 +1,11 @@
 """Исполнитель решений движка: ордера, комиссии, записи сделок, телеграм.
 
-Размер позиции — доля доступного капитала (по умолчанию 1/10, как в
-оригинале исследования), но не меньше минимальной суммы ордера биржи.
+Размер позиции — доля баланса кошелька (по умолчанию 1/10, как в
+оригинале исследования и в бектесте: equity * fraction), но не меньше
+минимальной суммы ордера биржи.
+
+Комиссии — точные, по каждому ордеру отдельно (userTrades с orderId):
+комиссия ордера не зависит от соседних ордеров той же монеты.
 
 Каждая сделка логируется (время, монета, причина входа, цена входа,
 причина выхода, результат в %) и отправляется в Telegram.
@@ -11,7 +15,6 @@
 """
 
 import logging
-import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Callable, Dict, Optional
@@ -72,9 +75,11 @@ class Executor:
     def _entry_qty(self, symbol: str, price: Decimal) -> Optional[Decimal]:
         """Количество для входа: доля баланса кошелька, вниз по шагу.
 
-        Баланс кошелька (balance), а не available_balance: в cross-марже
-        при открытой позиции available_balance API отдаёт 0 (весь кошелёк
-        — общий залог), и каскадные входы были бы пропущены.
+        Баланс кошелька (balance), а не available_balance: (1) по ТЗ и
+        бектесту каждая позиция — 1/10 капитала, одинаковая для первого
+        и каскадного входа; (2) в cross-марже при открытой позиции
+        available_balance API может отдавать 0 (весь кошелёк — общий
+        залог), и каскадные входы были бы пропущены.
         None — если после округления позиция меньше минимальной суммы
         ордера биржи (входить нет смысла, биржа его отклонит).
         """
@@ -87,7 +92,6 @@ class Executor:
 
     def _enter(self, symbol: str, action: EngineAction) -> None:
         engine = self.engines[symbol]
-        placed_at = int(time.time() * 1000)
         price_hint = action.ref_price
         qty = self._entry_qty(symbol, price_hint)
 
@@ -133,7 +137,7 @@ class Executor:
             engine.on_order_failed(action.kind)
             logger.error("%s: пустое исполнение входа", symbol)
             return
-        fill.fee = self.exchange.income_commission(symbol, placed_at)
+        fill.fee = self.exchange.order_commission(symbol, int(resp.order_id))
         engine.on_fill(action.kind, fill, entry_candle_close_time=action.candle_close_time)
 
         self.notifier.send(self._entry_text(symbol, action, fill))
@@ -149,7 +153,6 @@ class Executor:
     def _exit(self, symbol: str, action: EngineAction) -> None:
         engine = self.engines[symbol]
         deal = action.deal
-        placed_at = int(time.time() * 1000)
         try:
             resp = self.exchange.market_sell(symbol, deal.qty)
         except BinanceError as e:
@@ -167,8 +170,7 @@ class Executor:
             engine.state.deals[action.kind.value] = action.deal
             return
 
-        total_fees = self.exchange.income_commission(symbol, placed_at - 30_000_000)
-        exit_fee = max(total_fees - deal.entry_fee, Decimal("0"))
+        exit_fee = self.exchange.order_commission(symbol, int(resp.order_id))
         record = TradeRecord(
             symbol=symbol,
             kind=deal.kind,

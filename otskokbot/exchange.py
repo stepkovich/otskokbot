@@ -129,18 +129,39 @@ class BinanceFutures:
             avg_price=_dec(o.avg_price),
         )
 
-    def income_commission(self, symbol: str, start_ms: int) -> Decimal:
-        """Сумма комиссий (COMMISSION) по символу с момента времени — ответ биржи."""
-        total = Decimal("0")
-        rows = self._rest.get_income_history(
-            symbol=symbol,
-            income_type="COMMISSION",
-            start_time=int(start_ms) - 5000,
-            limit=100,
-        ).data()
-        for r in rows or []:
-            total += _dec(r.income)
-        return abs(total)
+    def order_commission(self, symbol: str, order_id: int) -> Decimal:
+        """Комиссия КОНКРЕТНОГО ордера — сумма commission его сделок.
+
+        Источник — userTrades с фильтром по orderId (ответ биржи).
+        Income history не привязана к ордеру: её временные окна ловят
+        комиссии соседних ордеров (каскадный вход — комиссию первого
+        входа, выход — все комиссии монеты за 8 часов), из-за чего
+        результаты сделок искажались. Здесь комиссии точные.
+        Пустой ответ (задержка записи) — до 3 попыток, затем 0.
+        """
+        for _ in range(3):
+            try:
+                rows = self._rest.account_trade_list(
+                    symbol=symbol, order_id=order_id, limit=1000
+                ).data()
+            except BinanceError as e:
+                logger.error("userTrades %s orderId=%s: %s", symbol, order_id, e)
+                return Decimal("0")
+            if rows:
+                total = Decimal("0")
+                for r in rows:
+                    if getattr(r, "commission_asset", "USDT") != "USDT":
+                        logger.warning(
+                            "%s: комиссия ордера %s в %s (не USDT) — не учтена",
+                            symbol, order_id, r.commission_asset,
+                        )
+                        continue
+                    total += _dec(r.commission)
+                return total
+            time.sleep(0.3)  # записи userTrades могут появляться с задержкой
+        logger.warning("userTrades %s orderId=%s пуст — комиссия принята за 0",
+                       symbol, order_id)
+        return Decimal("0")
 
     # ------------------------------------------------------------------ #
     #  Аккаунт
