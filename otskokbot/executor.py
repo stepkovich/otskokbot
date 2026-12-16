@@ -156,6 +156,15 @@ class Executor:
         try:
             resp = self.exchange.market_sell(symbol, deal.qty)
         except BinanceError as e:
+            if self.exchange.is_reduce_only_rejected(e):
+                # Позиции сокращать нечего — закрыта вне бота (вручную/ликвидация).
+                # Сделку снимаем, ставим паузу, не повторяем (иначе бесконечный цикл -2022).
+                logger.warning("%s: выход отклонён (-2022) — позиции нет, снимаю сделку (внешнее закрытие)", symbol)
+                self.notifier.send(
+                    f"⚠️ {symbol}: позиция закрыта вне бота — сделка снята, 20-минутная пауза"
+                )
+                engine.on_exit_fill(action.kind, action.candle_close_time)
+                return
             logger.error("Выход %s %s отклонён биржей: %s", symbol, action.kind.value, e)
             self.notifier.send(
                 f"⚠️ {symbol}: выход ({action.exit_reason.value}) отклонён биржей: {e}"

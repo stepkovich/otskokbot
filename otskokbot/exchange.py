@@ -213,5 +213,12 @@ class BinanceFutures:
         return "-4164" in str(getattr(e, "error_message", ""))
 
     @staticmethod
+    def is_reduce_only_rejected(e: BinanceError) -> bool:
+        """-2022: reduceOnly-продажа отклонена, позиции сокращать нечего —
+        позиция закрыта вне бота (вручную/ликвидацией)."""
+        return "-2022" in str(getattr(e, "error_message", "")) or \
+            "reduceonly" in str(getattr(e, "error_message", "")).lower()
+
+    @staticmethod
     def is_rate_limit(e: BinanceError) -> bool:
         return isinstance(e, TooManyRequestsError)
