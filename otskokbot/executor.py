@@ -70,13 +70,16 @@ class Executor:
     # ------------------------------------------------------------------ #
 
     def _entry_qty(self, symbol: str, price: Decimal) -> Optional[Decimal]:
-        """Количество для входа: доля доступного баланса, вниз по шагу.
+        """Количество для входа: доля баланса кошелька, вниз по шагу.
 
+        Баланс кошелька (balance), а не available_balance: в cross-марже
+        при открытой позиции available_balance API отдаёт 0 (весь кошелёк
+        — общий залог), и каскадные входы были бы пропущены.
         None — если после округления позиция меньше минимальной суммы
         ордера биржи (входить нет смысла, биржа его отклонит).
         """
         f = self.filters[symbol]
-        notional = self.exchange.available_usdt() * self.position_fraction
+        notional = self.exchange.usdt_balance() * self.position_fraction
         qty = quantize_qty_floor(notional / price, f.step_size)
         if qty < f.min_qty or qty * price < f.min_notional:
             return None
